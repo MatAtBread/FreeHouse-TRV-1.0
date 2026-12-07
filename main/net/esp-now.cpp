@@ -15,11 +15,16 @@
 #define MACSTR "%02X:%02X:%02X:%02X:%02X:%02X"
 #define MAC2STR(mac) mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
 #define NOW_RESPONSE_TIME 20 // Was 50ms
+#define PACK_VERSION 1       // PACK carries the hub's home channel and the RSSI it heard our JOIN at
+// When re-pairing, only move away from the previous hub if another is better by this much. Small, since
+// a manual unpair of a device on a marginally weaker hub should still be able to move it.
+#define ROAM_MARGIN_DB 3
 
 typedef uint8_t MACAddr[6];
 
 const MACAddr BROADCAST_ADDR = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 RTC_DATA_ATTR static MACAddr hub = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+RTC_DATA_ATTR static MACAddr prevHub = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // The hub we were last unpaired from
 RTC_DATA_ATTR static int wifiChannel = 0;
 RTC_DATA_ATTR static signed int avgRssi = 0;
 
@@ -35,11 +40,69 @@ std::string debugNetworkInfo() {
 
 typedef struct {
   MACAddr mac;
-  esp_wifi_rxctrl_t rx;
+  uint8_t channel; // The hub's home channel (v1 PACK), or the channel its strongest PACK was heard on (older hub)
+  bool v1;         // The hub sent a v1 PACK
+  int8_t bestRssi; // Strongest PACK heard on any channel. Score for older hubs, and v1 hubs with no on-channel samples
+  uint8_t samples; // v1: number of PACKs heard on the hub's home channel, summed below
+  int16_t downSum; // v1: sum of RSSI of those PACKs (hub -> TRV)
+  int16_t upSum;   // v1: sum of RSSI the hub reported for the JOINs that elicited them (TRV -> hub)
 } pairing_info_t;
 
 static pairing_info_t pairInfo[20];
-static pairing_info_t *nextPair = NULL;
+static pairing_info_t *volatile nextPair = NULL; // Non-NULL while collecting PACKs
+
+// Called from the receive callback for each PACK while collecting.
+// A hub is heard on adjacent channels too (2.4GHz channels overlap), so for v1 hubs only PACKs heard on the
+// hub's home channel are scored: off-channel ones are attenuated, and their channel is wrong.
+static void recordPack(const uint8_t *mac, const esp_wifi_rxctrl_t *rx, const uint8_t *data, int data_len) {
+  pairing_info_t *const end = nextPair;
+  if (end == NULL)
+    return;
+
+  uint8_t homeChannel = 0;
+  int8_t upRssi = 0;
+  if (data_len >= 7 && data[4] == PACK_VERSION && data[5] >= 1 && data[5] <= 14) {
+    homeChannel = data[5];
+    upRssi = (int8_t)data[6];
+  }
+
+  pairing_info_t *p = pairInfo;
+  while (p < end && memcmp(p->mac, mac, sizeof(MACAddr)))
+    p++;
+  if (p == end) {
+    if (end - pairInfo >= (int)(sizeof(pairInfo) / sizeof(pairing_info_t)))
+      return; // Table full: ignore further hubs
+    memset(p, 0, sizeof(*p));
+    memcpy(p->mac, mac, sizeof(MACAddr));
+    p->bestRssi = rx->rssi;
+    p->channel = rx->channel;
+    nextPair = end + 1;
+  } else if (rx->rssi > p->bestRssi) {
+    p->bestRssi = rx->rssi;
+    if (!p->v1 && !homeChannel)
+      p->channel = rx->channel;
+  }
+
+  if (homeChannel) {
+    p->v1 = true;
+    p->channel = homeChannel;
+    if (rx->channel == homeChannel) {
+      p->samples++;
+      p->downSum += rx->rssi;
+      p->upSum += upRssi;
+    }
+  }
+}
+
+// Higher is better. For v1 hubs, the weaker of the two directions, averaged over the on-channel samples.
+static int hubScore(const pairing_info_t *p) {
+  if (p->v1 && p->samples) {
+    const int down = p->downSum / p->samples;
+    const int up = p->upSum / p->samples;
+    return down < up ? down : up;
+  }
+  return p->bestRssi;
+}
 
 esp_err_t add_peer(const uint8_t *mac, uint8_t channel) {
   esp_now_peer_info_t peer;
@@ -125,27 +188,7 @@ void EspNet::data_receive_callback(const esp_now_recv_info_t *esp_now_info,
       ESP_LOGI(TAG, "Pairing finished!");
       return;
     }
-    if (nextPair - pairInfo >= sizeof(pairInfo) / sizeof(pairing_info_t))
-    {
-      nextPair = NULL;
-      ESP_LOGW(TAG, "Pairing table full");
-      return;
-    }
-    // Avoid duplicate macs
-    for (auto p = pairInfo; p < nextPair; p++)
-    {
-      if (memcmp(p->mac, esp_now_info->src_addr, sizeof(MACAddr)) == 0)
-      {
-        if (p->rx.rssi < esp_now_info->rx_ctrl->rssi)
-        {
-          p->rx = *esp_now_info->rx_ctrl;
-        }
-        return;
-      }
-    }
-    auto p = nextPair++;
-    p->rx = *esp_now_info->rx_ctrl;
-    memcpy(p->mac, esp_now_info->src_addr, sizeof(MACAddr));
+    recordPack(esp_now_info->src_addr, esp_now_info->rx_ctrl, data, data_len);
     return;
   }
 
@@ -161,15 +204,17 @@ void EspNet::data_receive_callback(const esp_now_recv_info_t *esp_now_info,
 
   if (memcmp(data, "NACK", 4) == 0)
   {
-    if (wifiChannel > 0 && (wifiChannel == esp_now_info->rx_ctrl->channel ||
-                            wifiChannel == esp_now_info->rx_ctrl->second))
+    // Only our own hub can unpair us. While scanning, hub is the broadcast address, so this also ignores
+    // stray NACKs that arrive mid-scan
+    if (wifiChannel > 0 && memcmp(esp_now_info->src_addr, hub, sizeof(MACAddr)) == 0)
     {
-      ESP_LOGW(TAG, "NACK from hub " MACSTR " on channel %d+%d. Disconnecting",
-               MAC2STR(esp_now_info->src_addr), esp_now_info->rx_ctrl->channel,
-               esp_now_info->rx_ctrl->second);
+      ESP_LOGW(TAG, "NACK from hub " MACSTR " on channel %d. Disconnecting",
+               MAC2STR(esp_now_info->src_addr), esp_now_info->rx_ctrl->channel);
       unpair();
-      return;
+    } else {
+      ESP_LOGI(TAG, "Ignore NACK from " MACSTR " (not our hub)", MAC2STR(esp_now_info->src_addr));
     }
+    return;
   }
 
   // Other unknown message received
@@ -297,36 +342,70 @@ void EspNet::pair_with_hub() {
     esp_now_send(BROADCAST_ADDR, this->joinPhrase, this->joinPhraseLen);
     delay(NOW_RESPONSE_TIME); // Wait for responses
   }
+
+  // If there's a choice to make, take a second sample on each candidate's home channel: a single
+  // packet's RSSI varies by several dB from one to the next
+  if (nextPair - pairInfo > 1) {
+    bool sampled[15] = {false};
+    for (auto p = pairInfo; p < nextPair; p++) {
+      const uint8_t ch = p->channel;
+      if (ch < sizeof(sampled) && !sampled[ch]) {
+        sampled[ch] = true;
+        set_channel(ch);
+        esp_now_send(BROADCAST_ADDR, this->joinPhrase, this->joinPhraseLen);
+        delay(NOW_RESPONSE_TIME);
+      }
+    }
+  }
+
   pairing_info_t *lastPair = nextPair;
   nextPair = NULL;
 
   pairing_info_t *best = NULL;
+  pairing_info_t *prev = NULL;
   for (auto p = pairInfo; p < lastPair; p++) {
-    add_peer(p->mac, p->rx.channel);
-    if (!best || p->rx.rssi > best->rx.rssi)
+    add_peer(p->mac, p->channel);
+    if (!best || hubScore(p) > hubScore(best))
       best = p;
+    if (memcmp(p->mac, prevHub, sizeof(MACAddr)) == 0)
+      prev = p;
+  }
+  if (debugFlag(DEBUG_LOG_INFO)) {
+    for (auto p = pairInfo; p < lastPair; p++) {
+      ESP_LOGI(TAG, "Hub " MACSTR " ch %u%s: down %d up %d (%u samples), best %d, score %d%s",
+               MAC2STR(p->mac), p->channel, p->v1 ? "" : " (old hub)",
+               p->samples ? p->downSum / p->samples : 0,
+               p->samples ? p->upSum / p->samples : 0, p->samples,
+               p->bestRssi, hubScore(p), p == prev ? " (previous)" : "");
+    }
+  }
+  // Prefer the hub we were on unless another is clearly better: re-pairing after a spurious disconnect is
+  // common, and this stops devices that are equidistant between hubs from flapping
+  if (prev && best != prev && hubScore(best) < hubScore(prev) + ROAM_MARGIN_DB) {
+    ESP_LOGI(TAG, "Staying with previous hub (score %d vs %d)", hubScore(prev), hubScore(best));
+    best = prev;
   }
 
   if (best == NULL) {
     ESP_LOGW(TAG, "Failed to find hub");
   } else {
-    ESP_LOGI(TAG, "Best hub " MACSTR " channel %d+%d, rssi %d",
-             MAC2STR(best->mac), best->rx.channel, best->rx.second,
-             best->rx.rssi);
     for (auto p = pairInfo; p < lastPair; p++) {
-      if (p != best && memcmp(p->mac, best->mac, sizeof(MACAddr))) {
-        add_peer(p->mac, p->rx.channel);
-        set_channel(p->rx.channel);
-        ERR_BACKTRACE(esp_now_send(p->mac, (const uint8_t *)"NACK", 5));
-        ESP_LOGI(TAG, "Nack'd hub " MACSTR " channel %d+%d, rssi %d",
-                 MAC2STR(p->mac), p->rx.channel, p->rx.second, p->rx.rssi);
+      if (p != best) {
+        add_peer(p->mac, p->channel);
+        set_channel(p->channel);
+        // Wait for the NACK to go before changing channel, or it may be lost and the hub keeps a stale pairing
+        xEventGroupClearBits(sendEvent, BIT0);
+        if (ERR_BACKTRACE(esp_now_send(p->mac, (const uint8_t *)"NACK", 5)) == ESP_OK)
+          xEventGroupWaitBits(sendEvent, BIT0, pdTRUE, pdTRUE, pdMS_TO_TICKS(NOW_RESPONSE_TIME));
+        ESP_LOGI(TAG, "Nack'd hub " MACSTR " channel %d, score %d",
+                 MAC2STR(p->mac), p->channel, hubScore(p));
       }
     }
 
     memcpy(hub, best->mac, sizeof(MACAddr));
-    set_channel(best->rx.channel);
-    ESP_LOGI(TAG, "Paired with hub " MACSTR " on channel %d", MAC2STR(hub),
-             wifiChannel);
+    set_channel(best->channel);
+    ESP_LOGI(TAG, "Paired with hub " MACSTR " on channel %d, score %d", MAC2STR(hub),
+             wifiChannel, hubScore(best));
   }
   esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_HOME_CHANNEL_CHANGE,
                                channel_change_event);
@@ -334,6 +413,8 @@ void EspNet::pair_with_hub() {
 
 void EspNet::unpair() {
   ESP_LOGI(TAG, "Unpairing from hub " MACSTR, MAC2STR(hub));
+  if (memcmp(hub, BROADCAST_ADDR, sizeof(hub)) != 0)
+    memcpy(prevHub, hub, sizeof(prevHub));
   memcpy(hub, BROADCAST_ADDR, sizeof(hub));
   wifiChannel = 0;
 }
