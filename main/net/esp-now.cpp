@@ -16,15 +16,11 @@
 #define MAC2STR(mac) mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
 #define NOW_RESPONSE_TIME 20 // Was 50ms
 #define PACK_VERSION 1       // PACK carries the hub's home channel and the RSSI it heard our JOIN at
-// When re-pairing, only move away from the previous hub if another is better by this much. Small, since
-// a manual unpair of a device on a marginally weaker hub should still be able to move it.
-#define ROAM_MARGIN_DB 3
 
 typedef uint8_t MACAddr[6];
 
 const MACAddr BROADCAST_ADDR = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 RTC_DATA_ATTR static MACAddr hub = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-RTC_DATA_ATTR static MACAddr prevHub = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // The hub we were last unpaired from
 RTC_DATA_ATTR static int wifiChannel = 0;
 RTC_DATA_ATTR static signed int avgRssi = 0;
 
@@ -362,28 +358,19 @@ void EspNet::pair_with_hub() {
   nextPair = NULL;
 
   pairing_info_t *best = NULL;
-  pairing_info_t *prev = NULL;
   for (auto p = pairInfo; p < lastPair; p++) {
     add_peer(p->mac, p->channel);
     if (!best || hubScore(p) > hubScore(best))
       best = p;
-    if (memcmp(p->mac, prevHub, sizeof(MACAddr)) == 0)
-      prev = p;
   }
   if (debugFlag(DEBUG_LOG_INFO)) {
     for (auto p = pairInfo; p < lastPair; p++) {
-      ESP_LOGI(TAG, "Hub " MACSTR " ch %u%s: down %d up %d (%u samples), best %d, score %d%s",
+      ESP_LOGI(TAG, "Hub " MACSTR " ch %u%s: down %d up %d (%u samples), best %d, score %d",
                MAC2STR(p->mac), p->channel, p->v1 ? "" : " (old hub)",
                p->samples ? p->downSum / p->samples : 0,
                p->samples ? p->upSum / p->samples : 0, p->samples,
-               p->bestRssi, hubScore(p), p == prev ? " (previous)" : "");
+               p->bestRssi, hubScore(p));
     }
-  }
-  // Prefer the hub we were on unless another is clearly better: re-pairing after a spurious disconnect is
-  // common, and this stops devices that are equidistant between hubs from flapping
-  if (prev && best != prev && hubScore(best) < hubScore(prev) + ROAM_MARGIN_DB) {
-    ESP_LOGI(TAG, "Staying with previous hub (score %d vs %d)", hubScore(prev), hubScore(best));
-    best = prev;
   }
 
   if (best == NULL) {
@@ -413,8 +400,6 @@ void EspNet::pair_with_hub() {
 
 void EspNet::unpair() {
   ESP_LOGI(TAG, "Unpairing from hub " MACSTR, MAC2STR(hub));
-  if (memcmp(hub, BROADCAST_ADDR, sizeof(hub)) != 0)
-    memcpy(prevHub, hub, sizeof(prevHub));
   memcpy(hub, BROADCAST_ADDR, sizeof(hub));
   wifiChannel = 0;
 }
